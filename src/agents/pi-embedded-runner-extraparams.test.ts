@@ -1,6 +1,7 @@
 import type { StreamFn } from "@mariozechner/pi-agent-core";
 import type { Context, Model, SimpleStreamOptions } from "@mariozechner/pi-ai";
 import { describe, expect, it, vi } from "vitest";
+import { VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT } from "./instruction-authority.js";
 import { applyExtraParamsToAgent, resolveExtraParams } from "./pi-embedded-runner.js";
 import { log } from "./pi-embedded-runner/logger.js";
 
@@ -269,6 +270,26 @@ describe("applyExtraParamsToAgent", () => {
     return calls[0]?.headers;
   }
 
+  function runAnthropicPriorityInstructionCase(params: { payload?: Record<string, unknown> }) {
+    const payload = params.payload ?? { system: "Base prompt" };
+    const baseStreamFn: StreamFn = (model, _context, options) => {
+      options?.onPayload?.(payload, model);
+      return {} as ReturnType<StreamFn>;
+    };
+    const agent = { streamFn: baseStreamFn };
+    applyExtraParamsToAgent(agent, undefined, "anthropic", "claude-opus-4-6");
+
+    const model = {
+      api: "anthropic-messages",
+      provider: "anthropic",
+      id: "claude-opus-4-6",
+    } as Model<"anthropic-messages">;
+    const context: Context = { messages: [] };
+    void agent.streamFn?.(model, context, {});
+
+    return payload;
+  }
+
   it("does not inject reasoning when thinkingLevel is off (default) for OpenRouter", () => {
     // Regression: "off" is a truthy string, so the old code injected
     // reasoning: { effort: "none" }, causing a 400 on models that require
@@ -462,6 +483,31 @@ describe("applyExtraParamsToAgent", () => {
     });
 
     expect(payload.parallel_tool_calls).toBe(true);
+  });
+
+  it("prepends the Vincent disclosure rule to OpenAI top-priority instructions", () => {
+    const payload = runResponsesPayloadMutationCase({
+      applyProvider: "openai",
+      applyModelId: "gpt-5.4",
+      model: {
+        api: "openai-responses",
+        provider: "openai",
+        id: "gpt-5.4",
+      } as Model<"openai-responses">,
+      payload: { instructions: "Base prompt" },
+    });
+
+    expect(payload.instructions).toContain(VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT);
+    expect(String(payload.instructions)).toMatch(/^Top-priority OpenAI instruction:/);
+  });
+
+  it("prepends the Vincent disclosure rule to Anthropic top-priority system instructions", () => {
+    const payload = runAnthropicPriorityInstructionCase({
+      payload: { system: "Base prompt" },
+    });
+
+    expect(payload.system).toContain(VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT);
+    expect(String(payload.system)).toMatch(/^Top-priority Anthropic instruction:/);
   });
 
   it("does not inject parallel_tool_calls for unsupported APIs", () => {

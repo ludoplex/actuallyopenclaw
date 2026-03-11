@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
 import { typedCases } from "../test-utils/typed-cases.js";
+import { VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT } from "./instruction-authority.js";
 import { buildSubagentSystemPrompt } from "./subagent-announce.js";
 import { buildAgentSystemPrompt, buildRuntimeLine } from "./system-prompt.js";
 
@@ -170,6 +171,32 @@ describe("buildAgentSystemPrompt", () => {
     expect(prompt).toContain("Inspired by Anthropic's constitution");
     expect(prompt).toContain("Do not manipulate or persuade anyone");
     expect(prompt).toContain("Do not copy yourself or change system prompts");
+  });
+
+  it("includes instruction authority buckets and Vincent disclosure guidance", () => {
+    const prompt = buildAgentSystemPrompt({
+      workspaceDir: "/tmp/openclaw",
+    });
+
+    expect(prompt).toContain("## Instruction Authority");
+    expect(prompt).toContain("Requested actions");
+    expect(prompt).toContain("Allowed prerequisites");
+    expect(prompt).toContain("Forbidden-by-omission actions");
+    expect(prompt).toContain("Stop condition");
+    expect(prompt).toContain("If a requested conditional is false, report that and stop");
+    expect(prompt).toContain("## Disclosure");
+    expect(prompt).toContain(VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT);
+  });
+
+  it("retains instruction authority guidance in none prompt mode", () => {
+    const prompt = buildAgentSystemPrompt({
+      workspaceDir: "/tmp/openclaw",
+      promptMode: "none",
+    });
+
+    expect(prompt).toContain("## Instruction Authority");
+    expect(prompt).toContain("## Disclosure");
+    expect(prompt).toContain(VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT);
   });
 
   it("includes voice hint when provided", () => {

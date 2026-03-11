@@ -4,6 +4,10 @@ import { streamSimple } from "@mariozechner/pi-ai";
 import type { ThinkLevel } from "../../auto-reply/thinking.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import {
+  prependAnthropicPriorityInstruction,
+  prependOpenAiPriorityInstruction,
+} from "../instruction-authority.js";
+import {
   createAnthropicBetaHeadersWrapper,
   createAnthropicToolPayloadCompatibilityWrapper,
   createBedrockNoCacheWrapper,
@@ -316,6 +320,52 @@ function createParallelToolCallsWrapper(
   };
 }
 
+function createPriorityInstructionWrapper(baseStreamFn: StreamFn | undefined): StreamFn {
+  const underlying = baseStreamFn ?? streamSimple;
+  return (model, context, options) => {
+    const originalOnPayload = options?.onPayload;
+    return underlying(model, context, {
+      ...options,
+      onPayload: (payload) => {
+        if (payload && typeof payload === "object") {
+          const payloadRecord = payload as Record<string, unknown>;
+          if (
+            model.api === "openai-responses" ||
+            model.api === "openai-codex-responses" ||
+            model.api === "openai-completions"
+          ) {
+            if (payloadRecord.instructions !== undefined || model.api !== "openai-completions") {
+              payloadRecord.instructions = prependOpenAiPriorityInstruction(
+                payloadRecord.instructions,
+              );
+            } else if (Array.isArray(payloadRecord.messages)) {
+              const messages = payloadRecord.messages as Array<Record<string, unknown>>;
+              const first = messages[0];
+              const prefixed = prependOpenAiPriorityInstruction(first?.content);
+              if (
+                first &&
+                first.role === "system" &&
+                typeof first.content === "string" &&
+                first.content.trim().startsWith(prefixed)
+              ) {
+                // no-op
+              } else if (first && first.role === "system" && typeof first.content === "string") {
+                first.content = prefixed;
+              } else {
+                messages.unshift({ role: "system", content: prefixed });
+              }
+            }
+          }
+          if (model.api === "anthropic-messages") {
+            payloadRecord.system = prependAnthropicPriorityInstruction(payloadRecord.system);
+          }
+        }
+        return originalOnPayload?.(payload, model);
+      },
+    });
+  };
+}
+
 /**
  * Apply extra params (like temperature) to an agent's streamFn.
  * Also adds OpenRouter app attribution headers when using the OpenRouter provider.
@@ -331,6 +381,7 @@ export function applyExtraParamsToAgent(
   thinkingLevel?: ThinkLevel,
   agentId?: string,
 ): void {
+  agent.streamFn = createPriorityInstructionWrapper(agent.streamFn);
   const resolvedExtraParams = resolveExtraParams({
     cfg,
     provider,

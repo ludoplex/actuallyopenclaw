@@ -4,6 +4,10 @@ import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
 import type { MemoryCitationsMode } from "../config/types.memory.js";
 import { listDeliverableMessageChannels } from "../utils/message-channel.js";
 import type { ResolvedTimeFormat } from "./date-time.js";
+import {
+  buildInstructionAuthoritySection,
+  VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT,
+} from "./instruction-authority.js";
 import type { EmbeddedContextFile } from "./pi-embedded-helpers.js";
 import type { EmbeddedSandboxInfo } from "./pi-embedded-runner/types.js";
 import { sanitizeForPromptLiteral } from "./sanitize-for-prompt.js";
@@ -416,11 +420,21 @@ export function buildAgentSystemPrompt(params: {
 
   // For "none" mode, return just the basic identity line
   if (promptMode === "none") {
-    return "You are a personal assistant running inside OpenClaw.";
+    return [
+      "You are a personal assistant running inside OpenClaw.",
+      "",
+      ...buildInstructionAuthoritySection(),
+      "## Disclosure",
+      `${VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT}.`,
+    ].join("\n");
   }
 
   const lines = [
     "You are a personal assistant running inside OpenClaw.",
+    "",
+    ...buildInstructionAuthoritySection(),
+    "## Disclosure",
+    `${VINCENT_SYSTEM_PROMPT_DISCLOSURE_TEXT}.`,
     "",
     "## Tooling",
     "Tool availability (filtered by policy):",

@@ -15,6 +15,8 @@ const runEmbeddedPiAgentMock = vi.fn();
 const runCliAgentMock = vi.fn();
 const runWithModelFallbackMock = vi.fn();
 const runtimeErrorMock = vi.fn();
+const countActiveDescendantRunsMock = vi.fn().mockReturnValue(0);
+const listDescendantRunsForRequesterMock = vi.fn().mockReturnValue([]);
 
 vi.mock("../../agents/model-fallback.js", () => ({
   runWithModelFallback: (params: {
@@ -34,6 +36,12 @@ vi.mock("../../agents/pi-embedded.js", async () => {
     runEmbeddedPiAgent: (params: unknown) => runEmbeddedPiAgentMock(params),
   };
 });
+
+vi.mock("../../agents/subagent-registry.js", () => ({
+  countActiveDescendantRuns: (...args: unknown[]) => countActiveDescendantRunsMock(...args),
+  listDescendantRunsForRequester: (...args: unknown[]) =>
+    listDescendantRunsForRequesterMock(...args),
+}));
 
 vi.mock("../../agents/cli-runner.js", async () => {
   const actual = await vi.importActual<typeof import("../../agents/cli-runner.js")>(
@@ -89,9 +97,13 @@ beforeEach(() => {
   runCliAgentMock.mockClear();
   runWithModelFallbackMock.mockClear();
   runtimeErrorMock.mockClear();
+  countActiveDescendantRunsMock.mockReset();
+  listDescendantRunsForRequesterMock.mockReset();
   loadCronStoreMock.mockClear();
   // Default: no cron jobs in store.
   loadCronStoreMock.mockResolvedValue({ version: 1, jobs: [] });
+  countActiveDescendantRunsMock.mockReturnValue(0);
+  listDescendantRunsForRequesterMock.mockReturnValue([]);
   resetSystemEventsForTest();
 
   // Default: no provider switch; execute the chosen provider+model.
@@ -313,6 +325,124 @@ describe("runReplyAgent authProfileId fallback scoping", () => {
     expect(call.provider).toBe("openai-codex");
     expect(call.authProfileId).toBeUndefined();
     expect(call.authProfileIdSource).toBeUndefined();
+  });
+});
+
+describe("runReplyAgent interim acknowledgement continuation", () => {
+  function createRun() {
+    const typing = createMockTypingController();
+    const sessionCtx = {
+      Provider: "webchat",
+      Surface: "webchat",
+      OriginatingChannel: "internal",
+      OriginatingTo: "session:1",
+      AccountId: "primary",
+      MessageSid: "msg",
+    } as unknown as TemplateContext;
+    const resolvedQueue = { mode: "interrupt" } as unknown as QueueSettings;
+    const followupRun = {
+      prompt: "hello",
+      summaryLine: "hello",
+      enqueuedAt: Date.now(),
+      run: {
+        agentId: "main",
+        agentDir: "/tmp/agent",
+        sessionId: "session",
+        sessionKey: "main",
+        messageProvider: "webchat",
+        sessionFile: "/tmp/session.jsonl",
+        workspaceDir: "/tmp",
+        config: {},
+        skillsSnapshot: {},
+        provider: "openai-codex",
+        model: "gpt-5.4",
+        thinkLevel: "low",
+        verboseLevel: "off",
+        elevatedLevel: "off",
+        bashElevated: {
+          enabled: false,
+          allowed: false,
+          defaultLevel: "off",
+        },
+        timeoutMs: 5_000,
+        blockReplyBreak: "message_end",
+      },
+    } as unknown as FollowupRun;
+
+    return runReplyAgent({
+      commandBody: "finish the task",
+      followupRun,
+      queueKey: "main",
+      resolvedQueue,
+      shouldSteer: false,
+      shouldFollowup: false,
+      isActive: false,
+      isStreaming: false,
+      typing,
+      sessionCtx,
+      sessionEntry: {
+        sessionId: "session",
+        updatedAt: Date.now(),
+        totalTokens: 1,
+      } as SessionEntry,
+      sessionStore: {
+        main: {
+          sessionId: "session",
+          updatedAt: Date.now(),
+          totalTokens: 1,
+        } as SessionEntry,
+      },
+      sessionKey: "main",
+      storePath: undefined,
+      defaultModel: "openai-codex/gpt-5.4",
+      agentCfgContextTokens: 100_000,
+      resolvedVerboseLevel: "off",
+      isNewSession: false,
+      blockStreamingEnabled: false,
+      resolvedBlockStreamingBreak: "message_end",
+      shouldInjectGroupIntro: false,
+      typingMode: "instant",
+    });
+  }
+
+  it("retries once when the first direct reply is only an acknowledgement", async () => {
+    runEmbeddedPiAgentMock
+      .mockResolvedValueOnce({
+        payloads: [{ text: "On it, give me a few minutes while I pull everything together." }],
+        meta: { agentMeta: { usage: { input: 10, output: 20 } } },
+      })
+      .mockResolvedValueOnce({
+        payloads: [{ text: "Completed the task." }],
+        meta: { agentMeta: { usage: { input: 10, output: 20 } } },
+      });
+
+    const result = await createRun();
+
+    expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(2);
+    expect(runEmbeddedPiAgentMock.mock.calls[1]?.[0]?.prompt).toContain(
+      "previous response was only an acknowledgement",
+    );
+    expect(result).toMatchObject({ text: "Completed the task." });
+  });
+
+  it("does not retry when descendants were spawned during the first pass", async () => {
+    runEmbeddedPiAgentMock.mockResolvedValueOnce({
+      payloads: [{ text: "On it, I spawned a subagent and it will auto-announce when done." }],
+      meta: { agentMeta: { usage: { input: 10, output: 20 } } },
+    });
+    listDescendantRunsForRequesterMock.mockReturnValue([
+      {
+        startedAt: Date.now() + 60_000,
+      },
+    ]);
+    countActiveDescendantRunsMock.mockReturnValue(0);
+
+    const result = await createRun();
+
+    expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      text: "On it, I spawned a subagent and it will auto-announce when done.",
+    });
   });
 });
 

@@ -4,6 +4,10 @@ import { DEFAULT_CONTEXT_TOKENS } from "../../agents/defaults.js";
 import { resolveModelAuthMode } from "../../agents/model-auth.js";
 import { isCliProvider } from "../../agents/model-selection.js";
 import { queueEmbeddedPiMessage } from "../../agents/pi-embedded.js";
+import {
+  countActiveDescendantRuns,
+  listDescendantRunsForRequester,
+} from "../../agents/subagent-registry.js";
 import { hasNonzeroUsage } from "../../agents/usage.js";
 import {
   resolveAgentIdFromSessionKey,
@@ -15,6 +19,11 @@ import {
   updateSessionStoreEntry,
 } from "../../config/sessions.js";
 import type { TypingMode } from "../../config/types.js";
+import {
+  pickLastDeliverablePayload,
+  pickLastNonEmptyTextFromPayloads,
+} from "../../cron/isolated-agent/helpers.js";
+import { isLikelyInterimCronMessage } from "../../cron/isolated-agent/subagent-followup.js";
 import { emitAgentEvent } from "../../infra/agent-events.js";
 import { emitDiagnosticEvent, isDiagnosticsEnabled } from "../../infra/diagnostic-events.js";
 import { generateSecureUuid } from "../../infra/secure-random.js";
@@ -59,6 +68,13 @@ import { createTypingSignaler } from "./typing-mode.js";
 import type { TypingController } from "./typing.js";
 
 const BLOCK_REPLY_SEND_TIMEOUT_MS = 15_000;
+const DIRECT_REPLY_INTERIM_CONTINUATION_PROMPT = [
+  "Your previous response was only an acknowledgement and did not complete the task.",
+  "Complete the original task now.",
+  "Do not send a status update like 'on it'.",
+  "Use tools when needed, including sessions_spawn for parallel subtasks, wait for spawned subagents to finish, then return only the final answer.",
+  "If a hard blocker prevents completion, state that blocker explicitly instead of sending an acknowledgement.",
+].join(" ");
 
 export async function runReplyAgent(params: {
   commandBody: string;
@@ -344,7 +360,9 @@ export async function runReplyAgent(params: {
     });
   try {
     const runStartedAt = Date.now();
-    const runOutcome = await runAgentTurnWithFallback({
+    const requesterSessionKey =
+      sessionKey?.trim() || followupRun.run.sessionKey?.trim() || undefined;
+    let runOutcome = await runAgentTurnWithFallback({
       commandBody,
       followupRun,
       sessionCtx,
@@ -367,6 +385,65 @@ export async function runReplyAgent(params: {
       storePath,
       resolvedVerboseLevel,
     });
+
+    if (runOutcome.kind === "final") {
+      return finalizeWithFollowup(runOutcome.payload, queueKey, runFollowupTurn);
+    }
+
+    let didRetryInterimAck = false;
+    while (!didRetryInterimAck && runOutcome.kind !== "final" && requesterSessionKey) {
+      const interimPayloads = runOutcome.runResult.payloads ?? [];
+      const interimDeliveryPayload = pickLastDeliverablePayload(interimPayloads);
+      const interimPayloadHasStructuredContent =
+        Boolean(interimDeliveryPayload?.mediaUrl) ||
+        (interimDeliveryPayload?.mediaUrls?.length ?? 0) > 0 ||
+        Object.keys(interimDeliveryPayload?.channelData ?? {}).length > 0;
+      const interimText = pickLastNonEmptyTextFromPayloads(interimPayloads)?.trim() ?? "";
+      const hasDescendantsSinceRunStart = listDescendantRunsForRequester(requesterSessionKey).some(
+        (entry) => {
+          const descendantStartedAt =
+            typeof entry.startedAt === "number" ? entry.startedAt : entry.createdAt;
+          return typeof descendantStartedAt === "number" && descendantStartedAt >= runStartedAt;
+        },
+      );
+      const shouldRetryInterimAck =
+        !runOutcome.runResult.meta?.error &&
+        !runOutcome.runResult.didSendViaMessagingTool &&
+        !interimPayloadHasStructuredContent &&
+        !interimPayloads.some((payload) => payload?.isError === true) &&
+        countActiveDescendantRuns(requesterSessionKey) === 0 &&
+        !hasDescendantsSinceRunStart &&
+        isLikelyInterimCronMessage(interimText);
+
+      if (!shouldRetryInterimAck) {
+        break;
+      }
+
+      didRetryInterimAck = true;
+      runOutcome = await runAgentTurnWithFallback({
+        commandBody: DIRECT_REPLY_INTERIM_CONTINUATION_PROMPT,
+        followupRun,
+        sessionCtx,
+        opts,
+        typingSignals,
+        blockReplyPipeline,
+        blockStreamingEnabled,
+        blockReplyChunking,
+        resolvedBlockStreamingBreak,
+        applyReplyToMode,
+        shouldEmitToolResult,
+        shouldEmitToolOutput,
+        pendingToolTasks,
+        resetSessionAfterCompactionFailure,
+        resetSessionAfterRoleOrderingConflict,
+        isHeartbeat,
+        sessionKey,
+        getActiveSessionEntry: () => activeSessionEntry,
+        activeSessionStore,
+        storePath,
+        resolvedVerboseLevel,
+      });
+    }
 
     if (runOutcome.kind === "final") {
       return finalizeWithFollowup(runOutcome.payload, queueKey, runFollowupTurn);
